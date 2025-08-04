@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""
+Arm-level CNV table – 48 rows, with UCSF category and coverage %
+"""
+
+from pathlib import Path
+import pandas as pd, math
+
+CN_GAIN, CN_LOSS = 2.3, 1.7
+MINOR_LOH = 0.3
+WHOLE_FR, MAJORITY_FR, PORTIONS_FR = 0.95, 0.50, 0.10
+OPP_MAX = 0.05
+DISTAL_EDGE, INTER_EDGE = 0.80, 0.20
+
+ROOT = Path(__file__).parent.parent
+CYTO_BED = ROOT / "cytobands" / "cytoBand.txt"
+GFF_DIR  = ROOT / "gff3" / "CUH_gff3"
+OUT_DIR  = ROOT / "cytoband_gtf"
+OUT_DIR.mkdir(exist_ok=True, parents=True)
+
+sf = lambda x: float(x) if x not in (".", "") else math.nan
+
+def load_bands():
+    cb = pd.read_csv(CYTO_BED, sep="\t", header=None,
+                     names=["chrom","b_start","b_end","band","stain"])
+    cb["arm"] = cb.band.str[0]
+    return cb, cb.groupby(["chrom","arm"])["b_end"].max()
+
+def read_gff(fp):
+    rows=[]
+    with open(fp) as fh:
+        for ln in fh:
+            if ln.startswith("#"): continue
+            c,_,t,s,e,_,_,_,a = ln.rstrip().split("\t")
+            if t!="CNV": continue
+            m={k:v for k,v in (p.split("=",1) for p in a.split(";") if "=" in p)}
+            if m.get("Filter","PASS")!="PASS": continue
+            rows.append((c,int(s)-1,int(e),
+                         sf(m.get("CopyNumberFloat",m.get("CopyNumber"))),
+                         sf(m.get("MinorCopyNumberFloat",m.get("MinorCopyNumber")))))
+    return pd.DataFrame(rows,columns=["chrom","start","end","cn","mcn"])
+
+dir_call = lambda cn: "gain" if cn>=CN_GAIN else ("loss" if cn<=CN_LOSS else "neutral")
+
+def cat(cov, a, s_off, e_off, arm):
+    if cov>=WHOLE_FR*a:     return arm
+    if cov>=MAJORITY_FR*a:  return f"majority of {arm}"
+    if cov>=PORTIONS_FR*a:  return f"portions of {arm}"
+    if e_off>=DISTAL_EDGE*a:return f"distal {arm}"
+    if s_off>=INTER_EDGE*a and e_off<=DISTAL_EDGE*a:
+        return f"interstitial {arm}"
+    return f"portions of {arm}"
+
+bands, arm_len = load_bands()
+chroms=[f"chr{i}" for i in range(1,23)]+["chrX","chrY"]
+
+for gff in GFF_DIR.glob("*.cnv.gff3"):
+    sid=gff.stem.split(".")[0]
+    seg=read_gff(gff)
+    seg["dir"]=seg.cn.apply(dir_call)
+
+    ov=seg.merge(bands,on="chrom")
+    ov=ov[(ov.start<ov.b_end)&(ov.end>ov.b_start)].copy()
+    ov["ovlp"]=ov.apply(
+        lambda r:max(0,min(r.end,r.b_end)-max(r.start,r.b_start)),axis=1)
+
+    out=[]
+    for c in chroms:
+        for arm in ("p","q"):
+            a_len=arm_len.get((c,arm),math.nan)
+            g=ov[(ov.chrom==c)&(ov.arm==arm)]
+            if g.empty:
+                out.append([c.lstrip("chr"),arm,"Diploid",0.0]); continue
+
+            gain_cov=g.loc[g.dir=="gain","ovlp"].sum()/a_len
+            loss_cov=g.loc[g.dir=="loss","ovlp"].sum()/a_len
+            loh_cov =g.loc[g.mcn<MINOR_LOH,"ovlp"].sum()/a_len
+
+            if max(gain_cov,loss_cov,loh_cov)<PORTIONS_FR:
+                out.append([c.lstrip("chr"),arm,"Diploid",0.0]); continue
+
+            if gain_cov>=MAJORITY_FR and loss_cov<OPP_MAX:
+                stretch=g[g.dir=="gain"]
+            elif loss_cov>=MAJORITY_FR and gain_cov<OPP_MAX:
+                stretch=g[g.dir=="loss"]
+            else:
+                stretch=g[g.mcn<MINOR_LOH] if loh_cov>=MAJORITY_FR else pd.DataFrame()
+
+            # ▶ if chosen subset empty, use whole-arm span
+            if stretch.empty:
+                stretch=pd.Series({"start":g.start.min(),
+                                   "end":g.end.max(),
+                                   "b_start":g.b_start.min(),
+                                   "b_end":g.b_end.max()})
+            else:
+                stretch=stretch.loc[stretch.ovlp.idxmax()]
+
+            cov=max(gain_cov,loss_cov,loh_cov)*a_len
+            s_off=stretch.start-stretch.b_start
+            e_off=stretch.end-stretch.b_start
+            cat_label=cat(cov,a_len,s_off,e_off,arm)
+
+            if gain_cov>=MAJORITY_FR and loss_cov<OPP_MAX:
+                change="Gain"; cov_pct=gain_cov
+            elif loss_cov>=MAJORITY_FR and gain_cov<OPP_MAX:
+                change="Loss"; cov_pct=loss_cov
+            elif loh_cov>=MAJORITY_FR:
+                change="LOH"; cov_pct=loh_cov
+            else:
+                change="Gain" if gain_cov>loss_cov else "Loss"
+                cov_pct=max(gain_cov,loss_cov)
+
+            out.append([c.lstrip("chr"),cat_label,change,round(100*cov_pct,1)])
+
+    pd.DataFrame(out,columns=["Chromosome","Category","Change","Coverage_%"]
+        ).to_csv(OUT_DIR/f"{sid}_arm.tsv",sep="\t",index=False)
+    print(f"{sid}: arm-level table written")
